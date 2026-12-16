@@ -1,0 +1,2 @@
+aiogram>=3.13
+fal-client>=0.5
