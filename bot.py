@@ -18,32 +18,45 @@ from aiogram.types import (
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("videousta")
 
+# ---------------------------------------------------------------------------
+# Sozlamalar (Railway Variables orqali kiritiladi)
+# FAL_KEY o'zgaruvchisini fal_client o'zi o'qiydi.
+# ---------------------------------------------------------------------------
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 T2V_MODEL = os.environ["FAL_MODEL"]
 I2V_MODEL = os.environ["FAL_I2V_MODEL"]
 T2V_ARGS = json.loads(os.getenv("FAL_EXTRA_ARGS", "{}"))
 I2V_ARGS = json.loads(os.getenv("FAL_I2V_EXTRA_ARGS", "{}"))
+# Rasmdan video modelida rasm parametri nomi (modelning API sahifasidan tekshiring)
+I2V_IMAGE_PARAM = os.getenv("FAL_I2V_IMAGE_PARAM", "image_url")
+GEN_TIMEOUT = int(os.getenv("GEN_TIMEOUT", "600"))
 
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 ALLOWED = {
     int(x) for x in os.getenv("ALLOWED_USERS", "").split(",") if x.strip()
 }
 
-# Railway Variables orqali kiriting. Karta raqamini kod ichiga yozmang.
 PAYMENT_CARD = os.getenv("PAYMENT_CARD", "")
 PAYMENT_OWNER = os.getenv("PAYMENT_OWNER", "")
-DB_PATH = os.getenv("DB_PATH", "videousta.sqlite3")
 
-# Har bir muvaffaqiyatli 5 soniyalik video = 1 kredit.
-# Boshqa davomiylik/model ishlatilsa, kredit narxini qayta belgilang.
-CREDIT_PER_VIDEO = int(os.getenv("CREDIT_PER_VIDEO", "1"))
-CUSTOM_CREDIT_PRICE = int(os.getenv("CUSTOM_CREDIT_PRICE", "5000"))
+# Railway'da Volume ulang va DB_PATH ni shu papkaga yo'naltiring (masalan /data/videousta.sqlite3)
+DB_PATH = os.getenv("DB_PATH") or (
+    "/data/videousta.sqlite3" if os.path.isdir("/data") else "videousta.sqlite3"
+)
+
+COURSE_URL = os.getenv("COURSE_URL", "https://t.me/bepul_ai_kursi")
+
+# 1 ta video = 10 kredit
+CREDIT_PER_VIDEO = int(os.getenv("CREDIT_PER_VIDEO", "10"))
+# Erkin balans to'ldirishda 1 kredit narxi (so'm). 10 kredit = 5000 so'm.
+CUSTOM_CREDIT_PRICE = int(os.getenv("CUSTOM_CREDIT_PRICE", "500"))
 MIN_TOPUP = int(os.getenv("MIN_TOPUP", "10000"))
+MAX_PROMPT_LEN = 1000
 
 PACKAGES = {
-    "start": {"name": "START", "credits": 10, "price": 50000},
-    "standard": {"name": "STANDARD", "credits": 30, "price": 150000},
-    "premium": {"name": "PREMIUM", "credits": 100, "price": 500000},
+    "standard": {"name": "STANDART", "credits": 100, "price": 50000},
+    "premium": {"name": "PREMIUM", "credits": 300, "price": 150000},
+    "vip": {"name": "VIP", "credits": 1000, "price": 500000},
 }
 
 TEXT_BTN = "🎬 Matndan video"
@@ -52,6 +65,7 @@ PACKAGES_BTN = "📦 Video paketlari"
 TOPUP_BTN = "💳 Balans to‘ldirish"
 BALANCE_BTN = "👛 Mening balansim"
 HISTORY_BTN = "📜 Video tarixim"
+COURSE_BTN = "🎓 Bepul AI kursi"
 HELP_BTN = "☎️ Yordam"
 ADMIN_BTN = "⚙️ Admin panel"
 
@@ -61,8 +75,26 @@ user_modes = {}
 user_states = {}
 
 
+# ---------------------------------------------------------------------------
+# Yordamchi funksiyalar
+# ---------------------------------------------------------------------------
+def som(n: int) -> str:
+    return f"{n:,}".replace(",", " ") + " so‘m"
+
+
+def reset(user_id: int):
+    user_modes.pop(user_id, None)
+    user_states.pop(user_id, None)
+
+
 def db():
     return sqlite3.connect(DB_PATH)
+
+
+def add_column_if_missing(conn, table: str, column: str, decl: str):
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
 
 def init_db():
@@ -99,6 +131,8 @@ def init_db():
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        add_column_if_missing(conn, "payments", "receipt_kind", "TEXT")
+        add_column_if_missing(conn, "payments", "receipt_unique_id", "TEXT")
         conn.commit()
 
 
@@ -156,22 +190,27 @@ def add_generation(user_id: int, kind: str, model: str, status: str):
         conn.commit()
 
 
-def allowed(m: Message) -> bool:
-    if ADMIN_ID and m.from_user.id == ADMIN_ID:
-        return True
-    return not ALLOWED or m.from_user.id in ALLOWED
-
-
 def is_admin(user_id: int) -> bool:
     return bool(ADMIN_ID) and user_id == ADMIN_ID
 
 
+def allowed_id(user_id: int) -> bool:
+    return is_admin(user_id) or not ALLOWED or user_id in ALLOWED
+
+
+def allowed(m: Message) -> bool:
+    return allowed_id(m.from_user.id)
+
+
+# ---------------------------------------------------------------------------
+# Klaviaturalar
+# ---------------------------------------------------------------------------
 def main_keyboard(user_id: int):
     rows = [
         [KeyboardButton(text=TEXT_BTN), KeyboardButton(text=IMAGE_BTN)],
         [KeyboardButton(text=PACKAGES_BTN), KeyboardButton(text=TOPUP_BTN)],
         [KeyboardButton(text=BALANCE_BTN), KeyboardButton(text=HISTORY_BTN)],
-        [KeyboardButton(text=HELP_BTN)],
+        [KeyboardButton(text=COURSE_BTN), KeyboardButton(text=HELP_BTN)],
     ]
     if is_admin(user_id):
         rows.append([KeyboardButton(text=ADMIN_BTN)])
@@ -179,34 +218,33 @@ def main_keyboard(user_id: int):
 
 
 def packages_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text=f"START — 10 kredit / 50 000 so‘m",
-            callback_data="buy:start"
-        )],
-        [InlineKeyboardButton(
-            text=f"STANDARD — 30 kredit / 150 000 so‘m",
-            callback_data="buy:standard"
-        )],
-        [InlineKeyboardButton(
-            text=f"PREMIUM — 100 kredit / 500 000 so‘m",
-            callback_data="buy:premium"
-        )],
-        [InlineKeyboardButton(text="⬅️ Bosh menyu", callback_data="menu")],
-    ])
+    rows = []
+    for key, p in PACKAGES.items():
+        videos = p["credits"] // CREDIT_PER_VIDEO
+        rows.append([InlineKeyboardButton(
+            text=f"{p['name']} — {p['credits']} kredit ({videos} video) / {som(p['price'])}",
+            callback_data=f"buy:{key}"
+        )])
+    rows.append([InlineKeyboardButton(text="⬅️ Bosh menyu", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def course_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🎓 Videodarslarni ko‘rish", url=COURSE_URL)
+    ]])
 
 
 def payment_review_keyboard(payment_id: str):
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="✅ Tasdiqlash", callback_data=f"payok:{payment_id}"
-        ),
-        InlineKeyboardButton(
-            text="❌ Rad etish", callback_data=f"payno:{payment_id}"
-        ),
+        InlineKeyboardButton(text="✅ Tasdiqlash", callback_data=f"payok:{payment_id}"),
+        InlineKeyboardButton(text="❌ Rad etish", callback_data=f"payno:{payment_id}"),
     ]])
 
 
+# ---------------------------------------------------------------------------
+# To'lovlar
+# ---------------------------------------------------------------------------
 def create_payment(user_id: int, amount: int, credits: int, package: str):
     payment_id = uuid.uuid4().hex[:12]
     with closing(db()) as conn:
@@ -221,41 +259,64 @@ def create_payment(user_id: int, amount: int, credits: int, package: str):
 def get_payment(payment_id: str):
     with closing(db()) as conn:
         return conn.execute("""
-            SELECT user_id, amount, credits, package, status, receipt_file_id
+            SELECT user_id, amount, credits, package, status,
+                   receipt_file_id, receipt_kind
             FROM payments WHERE id=?
         """, (payment_id,)).fetchone()
 
 
-async def begin_payment(m: Message, amount: int, credits: int, package: str):
-    if not PAYMENT_CARD or not PAYMENT_OWNER:
-        return await m.answer(
-            "⚠️ To‘lov rekvizitlari hali sozlanmagan. "
-            "Admin Railway Variables bo‘limiga PAYMENT_CARD va "
-            "PAYMENT_OWNER qiymatlarini kiritsin."
+def save_receipt(pid: str, user_id: int, file_id: str, kind: str, unique_id: str) -> str:
+    with closing(db()) as conn:
+        dup = conn.execute(
+            "SELECT 1 FROM payments WHERE receipt_unique_id=? LIMIT 1",
+            (unique_id,)
+        ).fetchone()
+        if dup:
+            return "duplicate"
+        cur = conn.execute(
+            "UPDATE payments SET receipt_file_id=?, receipt_kind=?, receipt_unique_id=? "
+            "WHERE id=? AND user_id=? AND status='pending'",
+            (file_id, kind, unique_id, pid, user_id)
         )
+        conn.commit()
+        return "ok" if cur.rowcount == 1 else "invalid"
 
-    payment_id = create_payment(m.from_user.id, amount, credits, package)
-    user_states[m.from_user.id] = {
-        "state": "receipt",
-        "payment_id": payment_id
-    }
-    await m.answer(
-        "💳 VIDEO USTA — TO‘LOV\n\n"
-        f"To‘lov summasi: {amount:,} so‘m\n".replace(",", " ") +
-        f"Hisobga tushadigan kredit: {credits}\n\n"
+
+def payment_text(amount: int, credits: int, package: str) -> str:
+    videos = credits // CREDIT_PER_VIDEO
+    return (
+        "💳 TO‘LOV MA’LUMOTLARI\n\n"
+        f"Paket: {package}\n"
+        f"Summa: {som(amount)}\n"
+        f"Kredit: {credits} ({videos} ta video)\n\n"
         f"Karta: {PAYMENT_CARD}\n"
         f"Karta egasi: {PAYMENT_OWNER}\n\n"
-        "To‘lovni amalga oshirgach, chek rasmini shu yerga yuboring.\n"
-        "⚠️ Balans pul tushumi tekshirilgandan keyin to‘ldiriladi.\n"
+        "To‘lovdan keyin chek rasmini (yoki PDF) shu yerga yuboring.\n"
+        "Balans admin pul tushumini tekshirganidan keyin to‘ldiriladi.\n"
         "Bekor qilish: /cancel"
     )
+
+
+NOT_CONFIGURED = (
+    "⚠️ To‘lov rekvizitlari hali sozlanmagan. "
+    "Admin Railway Variables bo‘limiga PAYMENT_CARD va PAYMENT_OWNER ni kiritsin."
+)
+
+
+async def start_payment(user_id: int, send, amount: int, credits: int, package: str):
+    if not PAYMENT_CARD or not PAYMENT_OWNER:
+        return await send(NOT_CONFIGURED)
+    pid = create_payment(user_id, amount, credits, package)
+    user_modes.pop(user_id, None)
+    user_states[user_id] = {"state": "receipt", "payment_id": pid}
+    await send(payment_text(amount, credits, package))
 
 
 async def notify_admin(bot: Bot, payment_id: str, m: Message):
     row = get_payment(payment_id)
     if not row or not ADMIN_ID:
         return
-    user_id, amount, credits, package, status, receipt = row
+    user_id, amount, credits, package, status, receipt, kind = row
     username = f"@{m.from_user.username}" if m.from_user.username else "username yo‘q"
     await bot.send_message(
         ADMIN_ID,
@@ -264,27 +325,54 @@ async def notify_admin(bot: Bot, payment_id: str, m: Message):
         f"Foydalanuvchi: {m.from_user.full_name}\n"
         f"Telegram ID: {user_id}\n"
         f"Username: {username}\n"
-        f"Summa: {amount:,} so‘m\n".replace(",", " ") +
+        f"Summa: {som(amount)}\n"
         f"Kredit: {credits}\nPaket: {package or 'Erkin balans'}",
         reply_markup=payment_review_keyboard(payment_id)
     )
     if receipt:
-        await bot.send_photo(ADMIN_ID, receipt, caption=f"Chek: {payment_id}")
+        if kind == "document":
+            await bot.send_document(ADMIN_ID, receipt, caption=f"Chek: {payment_id}")
+        else:
+            await bot.send_photo(ADMIN_ID, receipt, caption=f"Chek: {payment_id}")
 
 
+async def submit_receipt(m: Message, bot: Bot, file_id: str, kind: str, unique_id: str):
+    state = user_states.get(m.from_user.id, {})
+    pid = state.get("payment_id")
+    if not pid:
+        return await m.answer("To‘lov topilmadi. Qaytadan paketni tanlang.")
+    result = save_receipt(pid, m.from_user.id, file_id, kind, unique_id)
+    if result == "duplicate":
+        return await m.answer(
+            "⚠️ Bu chek avval yuborilgan. Yangi to‘lov chekini yuboring."
+        )
+    if result == "invalid":
+        user_states.pop(m.from_user.id, None)
+        return await m.answer("To‘lov topilmadi. Qaytadan paketni tanlang.")
+    user_states.pop(m.from_user.id, None)
+    await m.answer(
+        "✅ Chekingiz adminga yuborildi. "
+        "Pul tushumi tekshirilgach balansingiz to‘ldiriladi."
+    )
+    await notify_admin(bot, pid, m)
+
+
+# ---------------------------------------------------------------------------
+# Buyruqlar va menyu
+# ---------------------------------------------------------------------------
 @dp.message(CommandStart())
 async def start(m: Message):
     if not allowed(m):
         return await m.answer("Sizda ruxsat yo‘q.")
     upsert_user(m)
-    user_modes.pop(m.from_user.id, None)
-    user_states.pop(m.from_user.id, None)
+    reset(m.from_user.id)
     await m.answer(
         "👋 Assalomu alaykum!\n\n"
         "🎬 VIDEO USTA — Tasavvur sizdan, video bizdan!\n\n"
         "Matndan video yarating, rasmlarni jonlantiring, "
         "paket xarid qiling yoki balansingizni to‘ldiring.\n\n"
-        f"👛 Balansingiz: {get_credits(m.from_user.id)} kredit\n\n"
+        f"👛 Balansingiz: {get_credits(m.from_user.id)} kredit\n"
+        f"🎓 Botdan foydalanish videodarslari: {COURSE_URL}\n\n"
         "👇 Kerakli xizmatni tanlang:",
         reply_markup=main_keyboard(m.from_user.id)
     )
@@ -292,50 +380,60 @@ async def start(m: Message):
 
 @dp.message(Command("cancel"))
 async def cancel(m: Message):
-    user_states.pop(m.from_user.id, None)
-    user_modes.pop(m.from_user.id, None)
+    reset(m.from_user.id)
     await m.answer("Amal bekor qilindi.", reply_markup=main_keyboard(m.from_user.id))
+
+
+@dp.message(Command("addcredits"))
+async def addcredits(m: Message):
+    if not is_admin(m.from_user.id):
+        return
+    parts = (m.text or "").split()
+    if len(parts) != 3:
+        return await m.answer("Format: /addcredits USER_ID KREDIT")
+    try:
+        uid, amount = int(parts[1]), int(parts[2])
+    except ValueError:
+        return await m.answer("USER_ID va KREDIT raqam bo‘lishi kerak.")
+    change_credits(uid, amount)
+    await m.answer(f"✅ {uid} balansi: {get_credits(uid)} kredit")
+
+
+@dp.callback_query(F.data == "menu")
+async def back_to_menu(c: CallbackQuery):
+    reset(c.from_user.id)
+    await c.answer()
+    await c.message.answer(
+        "👇 Menyudan kerakli xizmatni tanlang.",
+        reply_markup=main_keyboard(c.from_user.id)
+    )
 
 
 @dp.message(F.text == PACKAGES_BTN)
 async def show_packages(m: Message):
     if not allowed(m):
         return await m.answer("Sizda ruxsat yo‘q.")
-    await m.answer("📦 VIDEO USTA PAKETLARI\n\nKerakli paketni tanlang:", reply_markup=packages_keyboard())
+    reset(m.from_user.id)
+    await m.answer(
+        "📦 VIDEO USTA PAKETLARI\n\n"
+        f"1 ta video = {CREDIT_PER_VIDEO} kredit.\n"
+        "Kerakli paketni tanlang:",
+        reply_markup=packages_keyboard()
+    )
 
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def buy_package(c: CallbackQuery):
-    if not allowed_message_id(c.from_user.id):
+    if not allowed_id(c.from_user.id):
         return await c.answer("Ruxsat yo‘q.", show_alert=True)
     key = c.data.split(":", 1)[1]
     pack = PACKAGES.get(key)
     if not pack:
         return await c.answer("Paket topilmadi.", show_alert=True)
     await c.answer()
-    await begin_payment_from_callback(c, pack["price"], pack["credits"], pack["name"])
-
-
-def allowed_message_id(user_id: int) -> bool:
-    return is_admin(user_id) or not ALLOWED or user_id in ALLOWED
-
-
-async def begin_payment_from_callback(c: CallbackQuery, amount: int, credits: int, package: str):
-    if not PAYMENT_CARD or not PAYMENT_OWNER:
-        return await c.message.answer(
-            "⚠️ To‘lov rekvizitlari sozlanmagan. Admin Railway Variables bo‘limini tekshirsin."
-        )
-    pid = create_payment(c.from_user.id, amount, credits, package)
-    user_states[c.from_user.id] = {"state": "receipt", "payment_id": pid}
-    await c.message.answer(
-        "💳 TO‘LOV MA’LUMOTLARI\n\n"
-        f"Summa: {amount:,} so‘m\n".replace(",", " ") +
-        f"Kredit: {credits}\n"
-        f"Karta: {PAYMENT_CARD}\n"
-        f"Karta egasi: {PAYMENT_OWNER}\n\n"
-        "To‘lovdan keyin chek rasmini yuboring.\n"
-        "Balans admin pul tushumini tekshirganidan keyin to‘ldiriladi.\n"
-        "Bekor qilish: /cancel"
+    await start_payment(
+        c.from_user.id, c.message.answer,
+        pack["price"], pack["credits"], pack["name"]
     )
 
 
@@ -343,11 +441,13 @@ async def begin_payment_from_callback(c: CallbackQuery, amount: int, credits: in
 async def topup_info(m: Message):
     if not allowed(m):
         return await m.answer("Sizda ruxsat yo‘q.")
+    reset(m.from_user.id)
     user_states[m.from_user.id] = {"state": "topup_amount"}
     await m.answer(
         "💳 ERKIN BALANS TO‘LDIRISH\n\n"
-        f"1 kredit = {CUSTOM_CREDIT_PRICE:,} so‘m (sozlanadigan qiymat).\n".replace(",", " ") +
-        f"Eng kam to‘lov: {MIN_TOPUP:,} so‘m.\n".replace(",", " ") +
+        f"1 kredit = {som(CUSTOM_CREDIT_PRICE)}.\n"
+        f"1 ta video = {CREDIT_PER_VIDEO} kredit = {som(CUSTOM_CREDIT_PRICE * CREDIT_PER_VIDEO)}.\n"
+        f"Eng kam to‘lov: {som(MIN_TOPUP)}.\n\n"
         "To‘ldirmoqchi bo‘lgan summangizni faqat raqam bilan yuboring.\n"
         "Masalan: 50000\n\nBekor qilish: /cancel"
     )
@@ -357,13 +457,19 @@ async def topup_info(m: Message):
 async def balance(m: Message):
     if not allowed(m):
         return await m.answer("Sizda ruxsat yo‘q.")
-    await m.answer(f"👛 Sizning balansingiz: {get_credits(m.from_user.id)} kredit")
+    reset(m.from_user.id)
+    credits = get_credits(m.from_user.id)
+    await m.answer(
+        f"👛 Sizning balansingiz: {credits} kredit "
+        f"({credits // CREDIT_PER_VIDEO} ta video)"
+    )
 
 
 @dp.message(F.text == HISTORY_BTN)
 async def history(m: Message):
     if not allowed(m):
         return await m.answer("Sizda ruxsat yo‘q.")
+    reset(m.from_user.id)
     with closing(db()) as conn:
         rows = conn.execute("""
             SELECT kind,status,created_at FROM generations
@@ -377,11 +483,24 @@ async def history(m: Message):
     await m.answer("\n".join(lines))
 
 
+@dp.message(F.text == COURSE_BTN)
+async def free_course(m: Message):
+    reset(m.from_user.id)
+    await m.answer(
+        "🎓 BEPUL AI KURSI\n\n"
+        "Botdan qanday foydalanishni o‘rgatuvchi videodarslar shu guruhda:",
+        reply_markup=course_keyboard()
+    )
+
+
 @dp.message(F.text == HELP_BTN)
 async def help_user(m: Message):
+    reset(m.from_user.id)
     await m.answer(
         "☎️ Yordam kerakmi?\n"
-        "To‘lov bo‘yicha chek yuboring yoki admin bilan bog‘laning."
+        "To‘lov bo‘yicha chek yuboring yoki admin bilan bog‘laning.\n\n"
+        "🎓 Botdan foydalanish videodarslari:",
+        reply_markup=course_keyboard()
     )
 
 
@@ -389,6 +508,7 @@ async def help_user(m: Message):
 async def admin_panel(m: Message):
     if not is_admin(m.from_user.id):
         return await m.answer("Bu bo‘lim faqat admin uchun.")
+    reset(m.from_user.id)
     with closing(db()) as conn:
         users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         pending = conn.execute(
@@ -404,11 +524,15 @@ async def admin_panel(m: Message):
         "⚙️ ADMIN PANEL\n\n"
         f"👥 Foydalanuvchilar: {users}\n"
         f"🧾 Kutilayotgan to‘lovlar: {pending}\n"
-        f"💰 Tasdiqlangan tushum: {paid:,} so‘m\n".replace(",", " ") +
-        f"🎬 Muvaffaqiyatli videolar: {videos}"
+        f"💰 Tasdiqlangan tushum: {som(paid)}\n"
+        f"🎬 Muvaffaqiyatli videolar: {videos}\n\n"
+        "Kredit qo‘shish: /addcredits USER_ID KREDIT"
     )
 
 
+# ---------------------------------------------------------------------------
+# Rasm, hujjat va matn
+# ---------------------------------------------------------------------------
 @dp.message(F.photo)
 async def handle_photo(m: Message, bot: Bot):
     if not allowed(m):
@@ -416,18 +540,8 @@ async def handle_photo(m: Message, bot: Bot):
 
     state = user_states.get(m.from_user.id, {})
     if state.get("state") == "receipt":
-        pid = state["payment_id"]
-        file_id = m.photo[-1].file_id
-        with closing(db()) as conn:
-            conn.execute(
-                "UPDATE payments SET receipt_file_id=? WHERE id=? AND user_id=? AND status='pending'",
-                (file_id, pid, m.from_user.id)
-            )
-            conn.commit()
-        user_states.pop(m.from_user.id, None)
-        await m.answer("✅ Chekingiz adminga yuborildi. Pul tushumi tekshirilgach balansingiz to‘ldiriladi.")
-        await notify_admin(bot, pid, m)
-        return
+        photo = m.photo[-1]
+        return await submit_receipt(m, bot, photo.file_id, "photo", photo.file_unique_id)
 
     if user_modes.get(m.from_user.id) != "image":
         return await m.answer("Avval 🖼 Rasmdan video tugmasini bosing.")
@@ -435,15 +549,46 @@ async def handle_photo(m: Message, bot: Bot):
     user_modes.pop(m.from_user.id, None)
     await generate_video(
         m, bot, kind="image", model=I2V_MODEL,
-        prompt=m.caption or "natural, smooth motion",
+        prompt=(m.caption or "natural, smooth motion")[:MAX_PROMPT_LEN],
         image_message=m
     )
+
+
+@dp.message(F.document)
+async def handle_document(m: Message, bot: Bot):
+    if not allowed(m):
+        return await m.answer("Sizda ruxsat yo‘q.")
+    state = user_states.get(m.from_user.id, {})
+    if state.get("state") != "receipt":
+        return await m.answer("Chek yuborish uchun avval paket yoki balans to‘ldirishni tanlang.")
+    mime = m.document.mime_type or ""
+    if not (mime.startswith("image/") or mime == "application/pdf"):
+        return await m.answer("Chekni rasm yoki PDF ko‘rinishida yuboring.")
+    await submit_receipt(m, bot, m.document.file_id, "document", m.document.file_unique_id)
 
 
 @dp.message(F.text)
 async def handle_text(m: Message, bot: Bot):
     if not allowed(m):
         return await m.answer("Sizda ruxsat yo‘q.")
+
+    if m.text == TEXT_BTN:
+        reset(m.from_user.id)
+        user_modes[m.from_user.id] = "text"
+        return await m.answer(
+            "🎬 MATNDAN VIDEO\n\nVideo g‘oyangizni batafsil yozing. "
+            f"Har bir video uchun {CREDIT_PER_VIDEO} kredit yechiladi "
+            "(xatolik bo‘lsa qaytariladi).\n\nBekor qilish: /cancel"
+        )
+
+    if m.text == IMAGE_BTN:
+        reset(m.from_user.id)
+        user_modes[m.from_user.id] = "image"
+        return await m.answer(
+            "🖼 RASMDAN VIDEO\n\nRasmni yuboring va izohiga harakat tavsifini yozing. "
+            f"Har bir video uchun {CREDIT_PER_VIDEO} kredit yechiladi "
+            "(xatolik bo‘lsa qaytariladi).\n\nBekor qilish: /cancel"
+        )
 
     state = user_states.get(m.from_user.id, {})
     if state.get("state") == "topup_amount":
@@ -452,81 +597,119 @@ async def handle_text(m: Message, bot: Bot):
         except ValueError:
             return await m.answer("Summani faqat raqam bilan yuboring. Masalan: 50000")
         if amount < MIN_TOPUP:
-            return await m.answer(f"Eng kam to‘lov {MIN_TOPUP:,} so‘m.".replace(",", " "))
+            return await m.answer(f"Eng kam to‘lov {som(MIN_TOPUP)}.")
         credits = amount // CUSTOM_CREDIT_PRICE
-        if credits < 1:
+        if credits < CREDIT_PER_VIDEO:
             return await m.answer("Bu summa uchun kredit yetarli emas.")
-        user_states.pop(m.from_user.id, None)
-        return await begin_payment(m, amount, credits, "Erkin balans")
-
-    if m.text == TEXT_BTN:
-        user_modes[m.from_user.id] = "text"
-        return await m.answer(
-            "🎬 MATNDAN VIDEO\n\nVideo g‘oyangizni batafsil yozing. "
-            "Har bir muvaffaqiyatli 5 soniyalik video uchun "
-            f"{CREDIT_PER_VIDEO} kredit yechiladi.\n\nBekor qilish: /cancel"
-        )
-
-    if m.text == IMAGE_BTN:
-        user_modes[m.from_user.id] = "image"
-        return await m.answer(
-            "🖼 RASMDAN VIDEO\n\nRasmni yuboring va izohiga harakat tavsifini yozing. "
-            "Har bir muvaffaqiyatli 5 soniyalik video uchun "
-            f"{CREDIT_PER_VIDEO} kredit yechiladi.\n\nBekor qilish: /cancel"
+        return await start_payment(
+            m.from_user.id, m.answer, amount, credits, "Erkin balans"
         )
 
     if user_modes.get(m.from_user.id) == "text":
         user_modes.pop(m.from_user.id, None)
         return await generate_video(
-            m, bot, kind="text", model=T2V_MODEL, prompt=m.text
+            m, bot, kind="text", model=T2V_MODEL,
+            prompt=m.text[:MAX_PROMPT_LEN]
         )
 
-    await m.answer("👇 Menyudan kerakli xizmatni tanlang.", reply_markup=main_keyboard(m.from_user.id))
+    await m.answer(
+        "👇 Menyudan kerakli xizmatni tanlang.",
+        reply_markup=main_keyboard(m.from_user.id)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Video yaratish
+# ---------------------------------------------------------------------------
+def extract_video_url(result: dict) -> str:
+    video = result.get("video")
+    if isinstance(video, dict) and video.get("url"):
+        return video["url"]
+    videos = result.get("videos")
+    if isinstance(videos, list) and videos and isinstance(videos[0], dict):
+        if videos[0].get("url"):
+            return videos[0]["url"]
+    raise ValueError(f"Natijada video havolasi topilmadi: {list(result.keys())}")
 
 
 async def generate_video(
     m: Message, bot: Bot, kind: str, model: str,
     prompt: str, image_message: Message = None
 ):
-    if not reserve_credits(m.from_user.id, CREDIT_PER_VIDEO):
+    uid = m.from_user.id
+    # Admin uchun kredit yechilmaydi
+    charge = 0 if is_admin(uid) else CREDIT_PER_VIDEO
+
+    if charge and not reserve_credits(uid, charge):
         return await m.answer(
             "❌ Balansingizda kredit yetarli emas.\n"
             "📦 Video paketlari yoki 💳 Balans to‘ldirish bo‘limidan foydalaning.",
-            reply_markup=main_keyboard(m.from_user.id)
+            reply_markup=main_keyboard(uid)
         )
 
-    wait = await m.answer("⏳ Video yaratilmoqda. Iltimos, kuting...")
+    wait = await m.answer("⏳ Video yaratilmoqda. Iltimos, kuting (1-5 daqiqa)...")
     try:
         args = {"prompt": prompt}
         if kind == "image":
             buf = io.BytesIO()
             await bot.download(image_message.photo[-1], destination=buf)
             image_url = await fal_client.upload_async(buf.getvalue(), "image/jpeg")
-            args["start_image_url"] = image_url
+            args[I2V_IMAGE_PARAM] = image_url
             args.update(I2V_ARGS)
         else:
             args.update(T2V_ARGS)
 
         async with generation_limit:
-            result = await fal_client.subscribe_async(model, arguments=args)
-
-        video_url = result["video"]["url"]
-        add_generation(m.from_user.id, kind, model, "success")
-        await m.answer_video(
-            video=video_url,
-            caption=f"✅ Videongiz tayyor!\nSarflandi: {CREDIT_PER_VIDEO} kredit\n"
-                    f"Qolgan balans: {get_credits(m.from_user.id)} kredit"
-        )
+            result = await asyncio.wait_for(
+                fal_client.subscribe_async(model, arguments=args),
+                timeout=GEN_TIMEOUT
+            )
+        video_url = extract_video_url(result)
     except Exception:
         log.exception("Video generation failed")
-        change_credits(m.from_user.id, CREDIT_PER_VIDEO)
-        add_generation(m.from_user.id, kind, model, "failed_refunded")
-        await m.answer("❌ Video yaratishda xatolik yuz berdi. Kredit balansingizga qaytarildi.")
+        if charge:
+            change_credits(uid, charge)
+        add_generation(uid, kind, model, "failed_refunded" if charge else "failed")
+        await m.answer(
+            "❌ Video yaratishda xatolik yuz berdi."
+            + (" Kredit balansingizga qaytarildi." if charge else "")
+        )
+        return
     finally:
         try:
             await wait.delete()
         except Exception:
             pass
+
+    add_generation(uid, kind, model, "success")
+    if charge:
+        cost_line = (
+            f"Sarflandi: {charge} kredit\n"
+            f"Qolgan balans: {get_credits(uid)} kredit"
+        )
+    else:
+        cost_line = "Admin rejimi: kredit yechilmadi"
+    try:
+        await m.answer_video(
+            video=video_url,
+            caption=f"✅ Videongiz tayyor!\n{cost_line}"
+        )
+    except Exception:
+        log.exception("Video sending failed")
+        await m.answer(
+            "✅ Video tayyor, lekin Telegramga yuklashda xato bo‘ldi. "
+            f"Havola orqali yuklab oling:\n{video_url}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Admin: to'lovni tasdiqlash / rad etish
+# ---------------------------------------------------------------------------
+async def safe_send(bot: Bot, user_id: int, text: str):
+    try:
+        await bot.send_message(user_id, text)
+    except Exception:
+        log.exception("Foydalanuvchiga xabar yuborib bo'lmadi: %s", user_id)
 
 
 @dp.callback_query(F.data.startswith("payok:"))
@@ -537,14 +720,16 @@ async def approve_payment(c: CallbackQuery, bot: Bot):
     row = get_payment(pid)
     if not row:
         return await c.answer("To‘lov topilmadi.", show_alert=True)
-    user_id, amount, credits, package, status, receipt = row
+    user_id, amount, credits, package, status, receipt, kind = row
     if status != "pending" or not receipt:
-        return await c.answer("To‘lov kutilayotgan holatda emas yoki chek yo‘q.", show_alert=True)
+        return await c.answer(
+            "To‘lov kutilayotgan holatda emas yoki chek yo‘q.", show_alert=True
+        )
 
     with closing(db()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         current = conn.execute(
-            "SELECT status,user_id,credits FROM payments WHERE id=?", (pid,)
+            "SELECT status FROM payments WHERE id=?", (pid,)
         ).fetchone()
         if not current or current[0] != "pending":
             conn.rollback()
@@ -554,19 +739,17 @@ async def approve_payment(c: CallbackQuery, bot: Bot):
             (pid,)
         )
         conn.execute(
-            "INSERT OR IGNORE INTO users(user_id,credits) VALUES(?,0)",
-            (user_id,)
+            "INSERT OR IGNORE INTO users(user_id,credits) VALUES(?,0)", (user_id,)
         )
         conn.execute(
-            "UPDATE users SET credits=credits+? WHERE user_id=?",
-            (credits, user_id)
+            "UPDATE users SET credits=credits+? WHERE user_id=?", (credits, user_id)
         )
         conn.commit()
 
     await c.answer("To‘lov tasdiqlandi.")
     await c.message.edit_reply_markup(reply_markup=None)
-    await bot.send_message(
-        user_id,
+    await safe_send(
+        bot, user_id,
         "✅ TO‘LOV TASDIQLANDI!\n\n"
         f"Hisobingizga {credits} kredit qo‘shildi.\n"
         f"Joriy balans: {get_credits(user_id)} kredit."
@@ -581,7 +764,7 @@ async def reject_payment(c: CallbackQuery, bot: Bot):
     row = get_payment(pid)
     if not row:
         return await c.answer("To‘lov topilmadi.", show_alert=True)
-    user_id, amount, credits, package, status, receipt = row
+    user_id, amount, credits, package, status, receipt, kind = row
     if status != "pending":
         return await c.answer("Bu to‘lov oldin ko‘rib chiqilgan.", show_alert=True)
     with closing(db()) as conn:
@@ -592,9 +775,10 @@ async def reject_payment(c: CallbackQuery, bot: Bot):
         conn.commit()
     await c.answer("To‘lov rad etildi.")
     await c.message.edit_reply_markup(reply_markup=None)
-    await bot.send_message(
-        user_id,
-        "❌ To‘lovingiz tasdiqlanmadi. Iltimos, chek va to‘lov ma’lumotlarini tekshirib, admin bilan bog‘laning."
+    await safe_send(
+        bot, user_id,
+        "❌ To‘lovingiz tasdiqlanmadi. Iltimos, chek va to‘lov ma’lumotlarini "
+        "tekshirib, admin bilan bog‘laning."
     )
 
 
@@ -602,6 +786,7 @@ async def main():
     init_db()
     if not ADMIN_ID:
         log.warning("ADMIN_ID sozlanmagan: admin panel ishlamaydi.")
+    log.info("Baza yo'li: %s", DB_PATH)
     bot = Bot(BOT_TOKEN)
     await dp.start_polling(bot)
 
