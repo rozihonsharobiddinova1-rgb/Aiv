@@ -185,11 +185,11 @@ def packages_keyboard():
             callback_data="buy:start"
         )],
         [InlineKeyboardButton(
-            text=f"STANDARD — 30 kredit / 120 000 so‘m",
+            text=f"STANDARD — 30 kredit / 150 000 so‘m",
             callback_data="buy:standard"
         )],
         [InlineKeyboardButton(
-            text=f"PREMIUM — 100 kredit / 300 000 so‘m",
+            text=f"PREMIUM — 100 kredit / 500 000 so‘m",
             callback_data="buy:premium"
         )],
         [InlineKeyboardButton(text="⬅️ Bosh menyu", callback_data="menu")],
