@@ -1131,6 +1131,14 @@ async def main():
         log.info("Prompt yordamchisi yoqilgan: %s", ANTHROPIC_MODEL)
     log.info("Baza yo'li: %s", DB_PATH)
     bot = Bot(BOT_TOKEN)
+    try:
+        from cleanup import setup_cleanup
+        setup_cleanup(bot, dp, {
+            TEXT_BTN, IMAGE_BTN, PACKAGES_BTN, TOPUP_BTN,
+            BALANCE_BTN, HISTORY_BTN, COURSE_BTN, HELP_BTN, ADMIN_BTN,
+        })
+    except ImportError:
+        log.warning("cleanup.py topilmadi, chatni tozalash o'chiq.")
     await dp.start_polling(bot)
 
 
